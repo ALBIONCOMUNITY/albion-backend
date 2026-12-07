@@ -66,6 +66,8 @@ TG_API = os.environ.get("TG_API_BASE", "https://api.telegram.org").rstrip("/")
 TG_COMMUNITY = os.environ.get("TG_COMMUNITY_CHAT", "-1003897608428").strip()
 APP_URL = os.environ.get("APP_URL", "https://invite.albioncomunity.co.uk/").strip()
 PUBLIC_URL = os.environ.get("PUBLIC_URL", "").strip().rstrip("/")
+TG_BOT_USERNAME = os.environ.get("TG_BOT_USERNAME", "albion_reads_bot").strip().lstrip("@")
+TG_WELCOME_TTL = int(os.environ.get("TG_WELCOME_TTL", "600") or 600)  # seconds before the group welcome is deleted
 ADMIN_KEY = os.environ.get("ALBION_ADMIN_KEY", "").strip()
 
 # Markets and their instruments (identical to v1)
@@ -218,6 +220,13 @@ def fetch_yahoo(symbol, interval, range_):
     with _cache_lock:
         _cache[key] = (time.time(), data)
     return data
+
+def daily_prev(symbol):
+    """Previous DAILY close (yesterday's close for the current session), for the day change.
+    chartPreviousClose is the close before the whole requested range, i.e. a multi-day change."""
+    d = fetch_yahoo(symbol, "1d", "5d")
+    closes = d["closes"]
+    return closes[-2] if len(closes) >= 2 else None
 
 # ── TECHNICAL INDICATORS (identical to v1) ──────────────────────
 def sma(values, period):
@@ -501,6 +510,43 @@ def record_tg_member(member, user, campaign, via, dm):
                   (member, user.get("username"), user.get("first_name"), campaign, time.time(),
                    1 if dm.get("ok") else 0, None if dm.get("ok") else str(dm.get("description", ""))[:200], via))
 
+def _already_sent(member):
+    with _conn_lock, _db() as c:
+        row = c.execute("SELECT dm_sent FROM tg_members WHERE member=?", (member,)).fetchone()
+    return bool(row and row[0])
+
+def welcome_in_group(msg):
+    """Someone joined by a direct invite link: the bot cannot DM them first, so it posts a short
+    welcome in the group with a button that opens the bot (/start group), which sends the personal
+    app link. The welcome deletes itself after TG_WELCOME_TTL seconds."""
+    time.sleep(3)  # let a join-request approval (separate update) record its DM first
+    users = [u for u in msg.get("new_chat_members", []) if not u.get("is_bot")]
+    fresh = []
+    for u in users:
+        member = clean_member(str(u.get("id", "")))
+        if member and not _already_sent(member):
+            record_tg_member(member, u, None, "direct",
+                             {"ok": False, "description": "direct link: welcome posted in group"})
+            fresh.append(u)
+    if not fresh:
+        return
+    names = ", ".join(f'<a href="tg://user?id={u["id"]}">{_esc(u.get("first_name") or "there")}</a>' for u in fresh)
+    params = dict(chat_id=msg["chat"]["id"], parse_mode="HTML", disable_web_page_preview=True,
+                  text=(f"👋 Welcome, {names}!\n"
+                        "Your free ALBION analysis app (3 reads a day) is one tap away: "
+                        "press the button and the bot sends you your personal link."),
+                  reply_markup={"inline_keyboard": [[{"text": "📊 Get your ALBION app",
+                                                      "url": f"https://t.me/{TG_BOT_USERNAME}?start=group"}]]})
+    if msg.get("is_topic_message") and msg.get("message_thread_id"):
+        params["message_thread_id"] = msg["message_thread_id"]
+    r = tg("sendMessage", **params)
+    print(f"[tg] direct join welcome members={[u['id'] for u in fresh]} ok={r.get('ok')}", flush=True)
+    if r.get("ok") and TG_WELCOME_TTL > 0:
+        mid = r["result"]["message_id"]
+        t_ = threading.Timer(TG_WELCOME_TTL, lambda: tg("deleteMessage", chat_id=msg["chat"]["id"], message_id=mid))
+        t_.daemon = True
+        t_.start()
+
 def handle_update(upd):
     jr = upd.get("chat_join_request")
     if jr and str(jr.get("chat", {}).get("id")) == TG_COMMUNITY:
@@ -515,6 +561,9 @@ def handle_update(upd):
         print(f"[tg] join approved member={member} campaign={campaign} dm={dm.get('ok')}", flush=True)
         return
     msg = upd.get("message") or {}
+    if str(msg.get("chat", {}).get("id")) == TG_COMMUNITY and msg.get("new_chat_members"):
+        welcome_in_group(msg)
+        return
     if msg.get("chat", {}).get("type") == "private" and (msg.get("text") or "").startswith("/start"):
         user = msg.get("from", {})
         member = clean_member(str(user.get("id", "")))
@@ -567,6 +616,7 @@ def analyse_market(market_key, op_type):
         for inst in market["instruments"]:
             for interval, label, range_ in timeframes:
                 fut[(inst["symbol"], interval)] = ex.submit(fetch_yahoo, inst["symbol"], interval, range_)
+            fut[(inst["symbol"], "daily_prev")] = ex.submit(daily_prev, inst["symbol"])
 
         for inst in market["instruments"]:
             sym = inst["symbol"]
@@ -605,7 +655,11 @@ def analyse_market(market_key, op_type):
                 direction = "neutral"
 
             price = tf_results[0].get("current_price")
-            prev = tf_results[0].get("prev_close")
+            try:
+                prev = fut[(sym, "daily_prev")].result(timeout=60)
+            except Exception as e:
+                errors.append(f"{sym}/daily: {e}")
+                prev = None
             change_pct = ((price - prev) / prev * 100) if (price and prev) else 0
 
             results.append({
