@@ -47,7 +47,7 @@ Telegram bot (webhook, same process):
 
 DEPLOY: on Railway attach a Volume mounted at /data and set ALBION_DB=/data/albion.db so the SQLite file survives restarts; without it the allowance counter resets on each deploy.
 """
-import json, os, re, time, threading, sqlite3, datetime, csv, io
+import json, os, re, time, threading, sqlite3, datetime, csv, io, secrets
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 import urllib.request, urllib.error
@@ -467,6 +467,49 @@ def tg(method, **params):
     except Exception as e:
         return {"ok": False, "description": type(e).__name__}
 
+# Public address of this server, for the webhook. Railway sets RAILWAY_PUBLIC_DOMAIN by itself.
+PUBLIC_URL = (os.environ.get("PUBLIC_URL", "").strip().rstrip("/")
+              or (("https://" + os.environ["RAILWAY_PUBLIC_DOMAIN"].strip())
+                  if os.environ.get("RAILWAY_PUBLIC_DOMAIN", "").strip() else ""))
+TG_STATUS = {"checked_at": None}
+
+def tg_autowire():
+    """Checks the bot token and points Telegram's webhook at this server.
+    Runs at startup, so the bot is connected after every deploy without any terminal step.
+    Never stores or returns the token or the secret."""
+    global TG_SECRET
+    st = {"checked_at": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()),
+          "token_set": bool(TG_TOKEN), "secret_set": bool(TG_SECRET),
+          "secret_source": "env" if TG_SECRET else None, "public_url": PUBLIC_URL or None}
+    if TG_TOKEN and not TG_SECRET:
+        # No secret configured: make one for this run; setWebhook below registers it with Telegram.
+        TG_SECRET = secrets.token_urlsafe(32).replace("-", "").replace("_", "")[:40]
+        st["secret_set"], st["secret_source"] = True, "generated"
+    me = tg("getMe")
+    st["bot_ok"] = bool(me.get("ok"))
+    st["bot_username"] = (me.get("result") or {}).get("username")
+    if not me.get("ok"):
+        st["bot_error"] = me.get("description")
+    if me.get("ok") and PUBLIC_URL:
+        want = PUBLIC_URL + "/tg/webhook"
+        r = tg("setWebhook", url=want, secret_token=TG_SECRET,
+               allowed_updates=["chat_join_request", "message"])
+        st["set_webhook"] = {"ok": r.get("ok"), "description": r.get("description")}
+        cm = tg("getChatMember", chat_id=TG_COMMUNITY, user_id=me["result"]["id"]).get("result") or {}
+        st["community_status"] = cm.get("status")
+        st["can_invite_users"] = cm.get("can_invite_users")
+        st["can_delete_messages"] = cm.get("can_delete_messages")
+    wh = (tg("getWebhookInfo").get("result") or {}) if me.get("ok") else {}
+    st["webhook_url"] = wh.get("url")
+    st["pending_updates"] = wh.get("pending_update_count")
+    st["last_error"] = wh.get("last_error_message")
+    st["last_error_at"] = (time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(wh["last_error_date"]))
+                           if wh.get("last_error_date") else None)
+    TG_STATUS.clear()
+    TG_STATUS.update(st)
+    print("telegram:", {k: v for k, v in st.items() if k not in ("public_url",)}, flush=True)
+    return st
+
 def app_link(member):
     """Personal link sent by the bot. Through /go when PUBLIC_URL is set, so the click is logged."""
     if PUBLIC_URL:
@@ -802,7 +845,17 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/health":
             self._json(200, {"status": "ok", "service": "ALBION Backend v2",
                              "time": time.strftime("%H:%M:%S UTC", time.gmtime()),
-                             "daily_limit": DAILY_LIMIT})
+                             "daily_limit": DAILY_LIMIT,
+                             "telegram_bot_ok": TG_STATUS.get("bot_ok")})
+
+        elif path == "/api/tg/status":
+            # Diagnosis of the Telegram link. Shows no token or secret. ?refresh=1 re-runs the setup.
+            if params.get("refresh", [""])[0] == "1":
+                if ADMIN_KEY and params.get("key", [""])[0] != ADMIN_KEY:
+                    self._json(403, {"error": "key required for refresh"})
+                    return
+                tg_autowire()
+            self._json(200, dict(TG_STATUS))
 
         elif path == "/api/markets":
             self._json(200, {k: {"label": v["label"], "count": v["count"],
@@ -906,4 +959,6 @@ if __name__ == "__main__":
     print(f"  Limit:   {DAILY_LIMIT} analyses/day/device (London date) · db: {DB_PATH}")
     migrate_db()
     server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    # Connect the Telegram bot shortly after the server is listening (setWebhook needs us reachable).
+    threading.Timer(5, lambda: tg_autowire()).start()
     server.serve_forever()
